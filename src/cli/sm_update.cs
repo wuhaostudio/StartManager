@@ -9,7 +9,7 @@ using StartManager.Shared;
 //   level 1  item list    one row per startup item (name / kind / enabled / monitor / target).
 //                         ↑↓ pick a row, Enter opens it.
 //   level 2  field form   the fields of that single item, one per row.
-//                         App:    名称 / 类型 / 应用地址 / 启动参数 / 窗口标题 / 监控时长 / 启用 / 进程名
+//                         App:    名称 / 类型 / 应用地址 / 启动参数 / 窗口标题 / 监控时长(相对) / 启用 / 进程名
 //                         Script: 名称 / 类型 / 脚本地址 / 启动器 / 宿主 / 启动参数 / 启用 / 进程名
 //                         ↑↓ pick a field, Enter edits it — a line editor for text
 //                         fields, an option list for the enabled flag / launcher.
@@ -65,7 +65,7 @@ namespace StartManager.Cli
             {
                 l.Add(new Field(F_ARGS, "启动参数", false));
                 l.Add(new Field(F_TITLE, "窗口标题", false));
-                l.Add(new Field(F_MONITOR, "监控时长", false));
+                l.Add(new Field(F_MONITOR, "监控时长(相对)", false));
             }
             l.Add(new Field(F_ON, "启用", false));
             l.Add(new Field(F_PROC, "进程名", true));
@@ -210,7 +210,7 @@ namespace StartManager.Cli
             return "该字段不可编辑";
         }
 
-        static bool TryParseMs(string s, out int ms)
+        public static bool TryParseMs(string s, out int ms)
         {
             ms = 0;
             s = (s == null ? "" : s).Trim().ToLowerInvariant();
@@ -242,6 +242,15 @@ namespace StartManager.Cli
             public int Caret;          // char index into Buffer
             public bool Done;          // Enter
             public bool Cancelled;     // Esc
+        }
+
+        // the text the line editor starts with. `clear` = Space was pressed:
+        // start from an empty buffer instead of the current value.
+        public static string EditInitial(Item it, string key, bool clear)
+        {
+            if (clear) return "";
+            string v = FieldText(it, key);
+            return (v == "(无)" || v == V_ALL) ? "" : v;
         }
 
         // feed one key; returns true when the edit is over
@@ -389,7 +398,7 @@ namespace StartManager.Cli
         }
 
         // level 2: the fields of one item
-        public static Frame BuildFormFrame(Config cfg, Item it, int sel, string status, bool canGoBack)
+        public static Frame BuildFormFrame(Config cfg, Item it, int sel, string status)
         {
             var f = new Frame();
             var fields = Fields(it);
@@ -426,7 +435,7 @@ namespace StartManager.Cli
             }
 
             f.Add("", null);
-            f.Add("↑↓ 选字段    Enter 编辑" + (canGoBack ? "    Esc 返回条目列表" : "") + "    q 退出", ConsoleColor.DarkGray);
+            f.Add("↑↓ 选字段    Enter 编辑    Space 清空重填    Esc 退出    q 退出", ConsoleColor.DarkGray);
             if (status.Length > 0) f.Add(status, StatusColor(status));
             return f;
         }
@@ -513,7 +522,7 @@ namespace StartManager.Cli
             // form level
             if (key == ConsoleKey.UpArrow) { c.Field = (c.Field + fields.Count - 1) % fields.Count; c.Status = ""; }
             else if (key == ConsoleKey.DownArrow) { c.Field = (c.Field + 1) % fields.Count; c.Status = ""; }
-            else if (key == ConsoleKey.Enter)
+            else if (key == ConsoleKey.Enter || key == ConsoleKey.Spacebar)
             {
                 if (fields[c.Field].ReadOnly) { c.Status = "“" + fields[c.Field].Label + "”只读（由启动器/路径推导）"; return; }
                 var opts = Choices(cfg, it, fields[c.Field].Key);
@@ -525,19 +534,17 @@ namespace StartManager.Cli
                     c.OptionOpen = true;
                     c.Status = "";
                 }
+                // text field: Enter (edit current) / Space (clear and edit) are the
+                // caller's job (it owns the terminal line editor)
             }
         }
 
-        // Esc: step exactly one level up. Returns true when there is nothing above
-        // (the caller quits). Used by Run so the behaviour is testable.
-        public static bool Back(Cursor c, bool hasList)
+        // Esc at the list or form level always ends the editor (it does not step
+        // back to the item list — the caller quits). Kept as a tiny pure function
+        // so the behaviour stays testable; inner modes (line editor / option list)
+        // still cancel just themselves.
+        public static bool Back(Cursor c)
         {
-            if (c.Level == LevelForm && hasList)
-            {
-                c.Level = LevelList;
-                c.Status = "取消修改（原值不变）";
-                return false;
-            }
             return true;
         }
 
@@ -581,7 +588,7 @@ namespace StartManager.Cli
         }
 
         // what the previous frame occupied, so a narrower frame can clear its tail
-        class Screen
+        public class Screen
         {
             public int Lines;
             public int Width;
@@ -598,7 +605,7 @@ namespace StartManager.Cli
             return Math.Max(w, floor);
         }
 
-        static void Draw(Frame f, Screen sc)
+        public static void Draw(Frame f, Screen sc)
         {
             int cw = ConsoleWidth();
             int pad = RenderWidth(f, sc.Width, cw);
@@ -662,7 +669,7 @@ namespace StartManager.Cli
             sc.Width = pad;
         }
 
-        static void ClearRegion(int lines)
+        public static void ClearRegion(int lines)
         {
             try
             {
@@ -675,12 +682,20 @@ namespace StartManager.Cli
             catch { }
         }
 
-        // the line editor, drawn under the current frame; null = cancelled (Esc)
-        static string EditTextInline(Item it, Field fld, Frame frame, Screen sc)
+        // Clear the visible window before a full-screen TUI starts. The frames only
+        // erase what *they* drew, so without this the previous command's output
+        // (e.g. a wider `sm list` table) stays visible around and below the form.
+        public static void ClearScreen()
+        {
+            ClearRegion(Math.Max(8, ConsoleHeight()) + 1);
+        }
+
+        // the line editor, drawn under the current frame; null = cancelled (Esc).
+        // clear = Space was pressed: start empty (the old value is discarded).
+        static string EditTextInline(Item it, Field fld, Frame frame, Screen sc, bool clear)
         {
             var st = new EditState();
-            st.Buffer = FieldText(it, fld.Key);
-            if (st.Buffer == "(无)" || st.Buffer == V_ALL) st.Buffer = "";
+            st.Buffer = EditInitial(it, fld.Key, clear);
             st.Caret = st.Buffer.Length;
             int width = Math.Max(frame.Width, 46);
             int cw = ConsoleWidth();
@@ -754,6 +769,7 @@ namespace StartManager.Cli
             try
             {
                 Console.CursorVisible = false;
+                ClearScreen();                                    // drop the previous command's output first
                 while (true)
                 {
                     var it = items[cur.Item];
@@ -765,7 +781,7 @@ namespace StartManager.Cli
                     }
                     else
                     {
-                        f = BuildFormFrame(cfg, it, cur.Field, cur.Status, only == null);
+                        f = BuildFormFrame(cfg, it, cur.Field, cur.Status);
                         if (cur.OptionOpen)
                         {
                             var opts = Choices(cfg, it, fields[cur.Field].Key);
@@ -783,20 +799,19 @@ namespace StartManager.Cli
 
                     ConsoleKeyInfo k = Console.ReadKey(true);
 
-                    // Esc always steps one level up; q always leaves
+                    // q always leaves; Esc at the list/form level leaves directly too
+                    // (only the option list keeps Esc as "cancel this choice")
                     if (!cur.OptionOpen && k.Key == ConsoleKey.Q) break;
-                    if (!cur.OptionOpen && k.Key == ConsoleKey.Escape)
-                    {
-                        if (Back(cur, only == null)) break;
-                        continue;
-                    }
+                    if (!cur.OptionOpen && k.Key == ConsoleKey.Escape) break;
 
-                    // Enter on a text field: the caller owns the terminal editor
-                    if (cur.Level == LevelForm && !cur.OptionOpen && k.Key == ConsoleKey.Enter && !IsChoiceField(cfg, items, cur))
+                    // Enter / Space on a text field: the caller owns the terminal editor.
+                    // Enter edits the current value, Space clears it first.
+                    bool editKey = k.Key == ConsoleKey.Enter || k.Key == ConsoleKey.Spacebar;
+                    if (cur.Level == LevelForm && !cur.OptionOpen && editKey && !IsChoiceField(cfg, items, cur))
                     {
                         var fld = fields[cur.Field];
                         if (fld.ReadOnly) { cur.Status = "“" + fld.Label + "”只读（由启动器/路径推导）"; continue; }
-                        string typed = EditTextInline(it, fld, f, sc);
+                        string typed = EditTextInline(it, fld, f, sc, k.Key == ConsoleKey.Spacebar);
                         if (typed == null) { cur.Status = "取消修改（原值不变）"; continue; }
                         string err = ApplyText(cfg, it, fld.Key, typed);
                         if (err != null) { cur.Status = err; continue; }

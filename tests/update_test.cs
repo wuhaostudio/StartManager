@@ -5,7 +5,8 @@ using System.Reflection;
 using StartManager.Cli;
 using StartManager.Shared;
 
-// update_test — the `sm update` editor (UpdateUi) and the script launcher tables.
+// update_test — the `sm update` editor (UpdateUi), the script launcher tables and
+// the relative monitor watch (Core.Watch.Step / MonitorMs / BuildWatches).
 // No console is needed: items/fields/values/validation, launcher resolution,
 // level navigation (ApplyKey / Back), the option list and the line-editor feed
 // are all pure. Scratch files land in the gitignored tests/bin.
@@ -242,11 +243,26 @@ static class UpdateTest
         Check(items[1].launcher == "powershell", "launcher option list applies the choice");
         Check(cur.Status.StartsWith("已保存"), "launcher choice reports the save");
 
-        // ---- Esc steps back ----
+        // ---- Esc always exits the editor (no step-back to the item list) ----
         cur.Level = UpdateUi.LevelForm;
-        Check(UpdateUi.Back(cur, true) == false && cur.Level == UpdateUi.LevelList, "Esc from the form returns to the list");
-        Check(UpdateUi.Back(cur, true) == true, "Esc from the list asks the caller to quit");
-        Check(UpdateUi.Back(cur, false) == true, "single-item form (no list) quits on Esc");
+        Check(UpdateUi.Back(cur), "Esc from the form exits the editor");
+        cur.Level = UpdateUi.LevelList;
+        Check(UpdateUi.Back(cur), "Esc from the list exits the editor");
+
+        // ---- Space: clear-and-edit / open the choice list ----
+        cur.Level = UpdateUi.LevelForm;
+        cur.Item = 0;                        // the app item
+        cur.Field = FieldIndex(UpdateUi.Fields(items[0]), "ON");
+        UpdateUi.ApplyKey(cfg, items, cur, ConsoleKey.Spacebar);
+        Check(cur.OptionOpen, "Space opens the option list on a choice field");
+        UpdateUi.ApplyKey(cfg, items, cur, ConsoleKey.Escape);
+        Check(!cur.OptionOpen, "Esc closes the option list without changing it");
+        cur.Field = FieldIndex(UpdateUi.Fields(items[0]), "TITLE");
+        UpdateUi.ApplyKey(cfg, items, cur, ConsoleKey.Spacebar);
+        Check(!cur.OptionOpen, "Space on a text field is left to the line editor");
+        Check(UpdateUi.EditInitial(app, "TITLE", false) == "", "placeholder title edits as empty");
+        Check(UpdateUi.EditInitial(app, "NAME", false) == app.name, "Enter starts from the current value");
+        Check(UpdateUi.EditInitial(app, "NAME", true) == "", "Space starts from an empty buffer");
 
         // ---- line editor ----
         var st = new UpdateUi.EditState();
@@ -273,6 +289,238 @@ static class UpdateTest
         UpdateUi.Feed(st2, K(ConsoleKey.Escape));
         Check(st2.Cancelled, "Esc cancels");
 
+        // ---- relative monitor watch: the clock starts at the first window ----
+        Check(Core.MonitorMs(new Item()) == 30000, "unset monitor defaults to 30s");
+        var app15 = App("Probe15", exeA);
+        app15.silentWindowMs = 15000;
+        Check(Core.MonitorMs(app15) == 15000, "explicit monitor kept");
+
+        var w = new Watch { item = app15, startedAt = 0, monitorMs = Core.MonitorMs(app15) };
+        Check(w.Step(0, false, Core.WaitFirstWindowMs) == WatchPhase.Waiting && !w.done, "no window yet -> waiting");
+        Check(w.Step(7900, false, Core.WaitFirstWindowMs) == WatchPhase.Waiting, "still waiting at 7.9s");
+        Check(w.Step(8000, true, Core.WaitFirstWindowMs) == WatchPhase.Started && w.firstSeen == 8000,
+            "first window at 8s starts the clock");
+        Check(w.Step(17000, true, Core.WaitFirstWindowMs) == WatchPhase.Watching && !w.done,
+            "9s after the first window still watching (absolute timing would have ended at 15s)");
+        Check(w.Step(22999, true, Core.WaitFirstWindowMs) == WatchPhase.Watching, "watch runs to first window + 15s");
+        Check(w.Step(23000, true, Core.WaitFirstWindowMs) == WatchPhase.Finished && w.done,
+            "done 15s after the first window");
+        Check(w.Step(30000, true, Core.WaitFirstWindowMs) == WatchPhase.Done, "a finished watch stays done");
+
+        var late = new Watch { item = app15, startedAt = 5000, monitorMs = 15000 };
+        Check(late.Step(184999, false, Core.WaitFirstWindowMs) == WatchPhase.Waiting, "wait cap counts from the item launch");
+        Check(late.Step(185000, false, Core.WaitFirstWindowMs) == WatchPhase.Timeout && late.done,
+            "no window by launch + 180s -> timeout");
+        Check(late.waitedMs == 180000, "timed-out watch reports the wait");
+
+        var appDefault = App("ProbeDef", exeA);
+        var wd = new Watch { item = appDefault, startedAt = 0, monitorMs = Core.MonitorMs(appDefault) };
+        Check(wd.Step(100, true, Core.WaitFirstWindowMs) == WatchPhase.Started, "default watch starts on the first window");
+        Check(wd.Step(30100, true, Core.WaitFirstWindowMs) == WatchPhase.Finished, "default monitor is 30s after the first window");
+
+        // ---- hook attribution: only input that belongs to the app releases it ----
+        var wpids = new HashSet<uint> { 500 };
+        var ilog = new InputLog();
+        int tick = 10000;
+        ilog.Record(new InputEvent { Kind = InputEvent.MouseDown, Tick = tick - 100, RootPid = 500 });
+        Check(Core.ManualWakeReason(ilog, wpids, tick, false, false) == "click",
+            "a click on the app's window = manual wake");
+        ilog.Record(new InputEvent { Kind = InputEvent.MouseDown, Tick = tick - 50, RootPid = 777 });
+        Check(Core.ManualWakeReason(ilog, wpids, tick, false, false) == "click",
+            "a click on another app does not mask the app click");
+
+        ilog = new InputLog();
+        ilog.Record(new InputEvent { Kind = InputEvent.KeyDown, Tick = tick - 100, ForegroundPid = 500 });
+        Check(Core.ManualWakeReason(ilog, wpids, tick, false, false) == "keys",
+            "typing into the app = manual wake");
+        ilog = new InputLog();
+        ilog.Record(new InputEvent { Kind = InputEvent.KeyDown, Tick = tick - 100, ForegroundPid = 777 });
+        ilog.Record(new InputEvent { Kind = InputEvent.MouseDown, Tick = tick - 100, RootPid = 777 });
+        Check(Core.ManualWakeReason(ilog, wpids, tick, false, false) == null,
+            "typing/clicking elsewhere does not release the item");
+
+        ilog = new InputLog();
+        ilog.Record(new InputEvent { Kind = InputEvent.MouseDown, Tick = tick - 3000, RootPid = 500 });
+        Check(Core.ManualWakeReason(ilog, wpids, tick, false, false) == null, "old app clicks expire");
+
+        // tray/taskbar/Start-menu clicks never reach the app: they count only when
+        // one of our hidden windows comes back right after them
+        ilog = new InputLog();
+        ilog.Record(new InputEvent { Kind = InputEvent.MouseDown, Tick = tick - 200, OnTaskbar = true });
+        Check(Core.ManualWakeReason(ilog, wpids, tick, false, false) == null,
+            "a shell click alone does not release an item");
+        Check(Core.ManualWakeReason(ilog, wpids, tick, true, false) == "tray/taskbar",
+            "shell click + our hidden window back = manual wake");
+        ilog = new InputLog();
+        ilog.Record(new InputEvent { Kind = InputEvent.MouseDown, Tick = tick - 2000, OnTaskbar = true });
+        Check(Core.ManualWakeReason(ilog, wpids, tick, true, false) == null, "stale shell clicks do not count");
+
+        // a hidden window coming back as the foreground window right after input
+        ilog = new InputLog();
+        ilog.Record(new InputEvent { Kind = InputEvent.KeyDown, Tick = tick - 300, ForegroundPid = 777 });
+        Check(Core.ManualWakeReason(ilog, wpids, tick, true, true) == "activated",
+            "foreground activation right after input = manual wake");
+        Check(Core.ManualWakeReason(ilog, wpids, tick, true, false) == null,
+            "activation needs the window in the foreground");
+        ilog = new InputLog();
+        Check(Core.ManualWakeReason(ilog, wpids, tick, true, true) == null,
+            "foreground activation without input is not manual");
+
+        // input log aging
+        ilog = new InputLog();
+        ilog.Record(new InputEvent { Kind = InputEvent.KeyDown, Tick = tick - 5000, ForegroundPid = 500 });
+        ilog.Record(new InputEvent { Kind = InputEvent.KeyDown, Tick = tick - 100, ForegroundPid = 777 });
+        Check(ilog.Count == 2, "the input log keeps events");
+        ilog.Trim(tick, 1000);
+        Check(ilog.Count == 1, "the input log trims stale events");
+
+        // foreground matching
+        Check(Core.IsForegroundItem((IntPtr)101, (IntPtr)101, 0, wpids), "same hwnd is foreground");
+        Check(Core.IsForegroundItem((IntPtr)101, (IntPtr)202, 500, wpids), "same pid is foreground");
+        Check(!Core.IsForegroundItem((IntPtr)101, (IntPtr)202, 777, wpids), "another pid is not foreground");
+
+        // hidden-window restore detection
+        var wr = new Watch { item = appDefault, startedAt = 0, monitorMs = 30000 };
+        wr.NoteHidden(new List<IntPtr> { (IntPtr)101 });
+        bool wvis = false;
+        Func<IntPtr, bool> wvisfn = delegate(IntPtr h) { return h == (IntPtr)101 && wvis; };
+        Check(wr.FindRestoredHiddenWindow(wvisfn) == IntPtr.Zero && wr.hidden[(IntPtr)101],
+            "an invisible tracked window is marked seen-hidden, not restored");
+        wvis = true;
+        Check(wr.FindRestoredHiddenWindow(wvisfn) == (IntPtr)101, "a tracked window visible again = restored");
+        wr.ReArm((IntPtr)101);
+        Check(!wr.hidden[(IntPtr)101], "re-arm lets an app re-show be hidden again");
+        var wother = new Watch { item = appDefault, startedAt = 0, monitorMs = 30000 };
+        wother.NoteHidden(new List<IntPtr> { (IntPtr)303 });
+        Check(wother.FindRestoredHiddenWindow(delegate(IntPtr h) { return h == (IntPtr)404; }) == IntPtr.Zero,
+            "a different (new) window is not a restore");
+
+        var watches = Core.BuildWatches(cfg.items, 1000);
+        Check(watches.Count == 1 && ReferenceEquals(watches[0].item, app) && watches[0].startedAt == 1000
+            && watches[0].monitorMs == Core.MonitorMs(app),
+            "watches: one per app item, launch time + monitor taken from the item");
+        var mixed = new List<Item> { app15, scr, new Item { name = "NoProc", exe = "" } };
+        Check(Core.BuildWatches(mixed, 0).Count == 1, "watches: scripts and items without a process are skipped");
+
+        // ---- guided add wizard (pure step machine) ----
+        var wcfg = new Config();
+        wcfg.items.Add(App("ProbeA", exeA));
+        var w1 = Wizard.Reset();
+        Check(Wizard.Question(w1).Contains("路径") && Wizard.Default(wcfg, w1) == "",
+            "wizard starts by asking for the target");
+        Wizard.Submit(wcfg, w1, "");
+        Check(w1.step == Wizard.S_TARGET && w1.error.Length > 0, "empty target is rejected");
+        Wizard.Submit(wcfg, w1, Path.Combine(Dir, "missing.exe"));
+        Check(w1.step == Wizard.S_TARGET && w1.error.Contains("不存在"), "missing target is rejected");
+        Wizard.Submit(wcfg, w1, exeB);
+        Check(w1.step == Wizard.S_NAME && !w1.isScript && w1.item.exe == Path.GetFullPath(exeB),
+            "app target moves to the name step");
+        Check(Wizard.Default(wcfg, w1) == "probeB", "name default = exe file name");
+        Wizard.Submit(wcfg, w1, "");
+        Check(w1.item.name == "probeB" && !w1.overwrite && w1.step == Wizard.S_ARGS,
+            "empty name accepts the default");
+        Wizard.Submit(wcfg, w1, "--background");
+        Check(w1.item.args == "--background" && w1.step == Wizard.S_TITLE, "args are captured");
+        Wizard.Submit(wcfg, w1, "");
+        Check(w1.item.windowTitle == "" && w1.step == Wizard.S_MONITOR, "empty title = all windows");
+        Check(Wizard.Default(wcfg, w1) == "30s", "monitor default = 30s");
+        Wizard.Submit(wcfg, w1, "");
+        Check(w1.item.silentWindowMs == 0 && w1.step == Wizard.S_ENABLED, "empty monitor keeps the 30s default");
+        Wizard.Submit(wcfg, w1, "否");
+        Check(!w1.item.enabled && w1.step == Wizard.S_CONFIRM && wcfg.items.Count == 1,
+            "nothing is saved before the confirm step");
+        Wizard.Submit(wcfg, w1, "");
+        Check(w1.savedCount == 1 && w1.step == Wizard.S_MORE && wcfg.items.Count == 2
+            && wcfg.items[1].name == "probeB" && wcfg.items[1].args == "--background" && !wcfg.items[1].enabled,
+            "Enter on the confirm step saves the item");
+        Wizard.Submit(wcfg, w1, "");
+        Check(w1.done, "Enter at the more step ends the wizard");
+
+        // custom monitor + bad answers
+        var w2 = Wizard.Reset();
+        Wizard.Submit(wcfg, w2, exeB);
+        Wizard.Submit(wcfg, w2, "ProbeC2");
+        Wizard.Submit(wcfg, w2, "");
+        Wizard.Submit(wcfg, w2, "");
+        Wizard.Submit(wcfg, w2, "45s");
+        Check(w2.item.silentWindowMs == 45000 && w2.step == Wizard.S_ENABLED, "custom monitor accepted");
+        Wizard.Submit(wcfg, w2, "bad");
+        Check(w2.step == Wizard.S_ENABLED && w2.error.Length > 0, "bad enabled answer rejected");
+        Wizard.Submit(wcfg, w2, "n");
+        Check(!w2.item.enabled && w2.step == Wizard.S_CONFIRM, "n disables the item");
+
+        // script flow: launcher default from the extension
+        var w3 = Wizard.Reset();
+        Wizard.Submit(wcfg, w3, ahk);
+        Check(w3.step == Wizard.S_LAUNCHER && w3.isScript, "script target asks for a launcher");
+        Check(Wizard.Default(wcfg, w3) == "autohotkey", "launcher default comes from the extension");
+        Wizard.Submit(wcfg, w3, "");
+        Check(w3.item.launcher == "autohotkey" && w3.item.hostExe == AHK && w3.step == Wizard.S_NAME,
+            "launcher default resolves the host + args");
+        Wizard.Submit(wcfg, w3, "");
+        Check(w3.item.name == "probe" && w3.step == Wizard.S_ENABLED, "script skips args/title/monitor");
+        Wizard.Submit(wcfg, w3, "");
+        Wizard.Submit(wcfg, w3, "");
+        Check(w3.savedCount == 1 && w3.step == Wizard.S_MORE && wcfg.items.Count == 3
+            && wcfg.items[2].script && wcfg.items[2].hostArgs == "{script}",
+            "script item saved with the host template");
+
+        // same name = replace, not duplicate
+        var w4 = Wizard.Reset();
+        Wizard.Submit(wcfg, w4, exeA);
+        Wizard.Submit(wcfg, w4, "");
+        Check(w4.overwrite, "existing name is flagged for overwrite");
+        Wizard.Submit(wcfg, w4, "--new");
+        Wizard.Submit(wcfg, w4, "");
+        Wizard.Submit(wcfg, w4, "");
+        Wizard.Submit(wcfg, w4, "y");
+        Wizard.Submit(wcfg, w4, "");
+        Check(w4.savedCount == 1 && wcfg.items.Count == 3 && wcfg.items[0].args == "--new",
+            "confirm replaces the same-name item instead of duplicating it");
+        Wizard.Submit(wcfg, w4, "y");
+        Check(w4.step == Wizard.S_TARGET && w4.item.exe == "" && w4.savedCount == 1,
+            "y at the more step restarts a fresh item");
+
+        // unknown script extension
+        var w5 = Wizard.Reset();
+        Wizard.Submit(wcfg, w5, Path.Combine(Dir, "probe.xyz"));
+        Check(w5.step == Wizard.S_TARGET && w5.error.Contains("launchers learn"),
+            "unknown script extension points at sm launchers learn");
+
+        var wf = Wizard.BuildFrame(wcfg, Wizard.Reset(), "");
+        string wfText = string.Join("\n", wf.Lines.ToArray());
+        Check(wfText.Contains("引导式添加") && wfText.Contains("路径"), "wizard frame shows the title and the first question");
+        Check(wf.Width >= 60, "wizard frame has a stable width");
+
+        // ---- wizard console loop driven by scripted keys (no terminal needed) ----
+        var qcfg = new Config();
+        var keys = new Queue<ConsoleKeyInfo>();
+        foreach (var ch in @"C:\Windows\System32\notepad.exe") keys.Enqueue(Ch(ch));
+        for (int i = 0; i < 8; i++) keys.Enqueue(K(ConsoleKey.Enter));
+        int frames = 0;
+        var qst = Wizard.Drive(qcfg, delegate { return keys.Dequeue(); }, delegate(UpdateUi.Frame f) { frames++; });
+        Check(qst.done && !qst.cancelled && qcfg.items.Count == 1 && qcfg.items[0].name == "notepad"
+            && qcfg.items[0].exe.EndsWith(@"\notepad.exe", StringComparison.OrdinalIgnoreCase),
+            "scripted wizard run adds notepad and finishes");
+        Check(keys.Count == 0, "the Enter at the more prompt ends the loop (no keys left over)");
+        Check(frames > 8, "the wizard draws one frame per key");
+
+        var ecfg = new Config();
+        var ekeys = new Queue<ConsoleKeyInfo>();
+        ekeys.Enqueue(K(ConsoleKey.Escape));
+        var est = Wizard.Drive(ecfg, delegate { return ekeys.Dequeue(); }, delegate(UpdateUi.Frame f) { });
+        Check(est.cancelled && ecfg.items.Count == 0, "Esc ends the wizard without writing");
+
+        // ---- `sm update <name>` fuzzy lookup ----
+        Check(Core.MatchItems(cfg, "ProbeC").Count == 1, "match by item name");
+        Check(Core.MatchItems(cfg, "probeA").Count == 1, "match falls back to the process name");
+        Check(Core.MatchItems(cfg, "probeA.exe").Count == 1, "match falls back to the exe file name");
+        Check(Core.MatchItems(cfg, "nope").Count == 0, "unknown key matches nothing");
+        var dup = new Config();
+        dup.items.Add(App("First", exeA));
+        dup.items.Add(App("Second", exeA));
+        Check(Core.MatchItems(dup, "probeA").Count == 2, "ambiguous process name returns every match");
+
         // ---- persistence ----
         cfg.items[1].launcher = "autohotkey";
         cfg.items[1].hostExe = AHK;
@@ -290,9 +538,9 @@ static class UpdateTest
         string listText = string.Join("\n", listFrame.Lines.ToArray());
         Check(listText.Contains("名称") && listText.Contains("类型"), "list frame has name + kind headers");
         Check(UpdateUi.SummaryLine(UpdateUi.BuildItems(cfg, null)).Contains("应用 1 · 脚本 1"), "summary counts apps + scripts");
-        var formApp = UpdateUi.BuildFormFrame(cfg, cfg.items[0], 1, "", true);
+        var formApp = UpdateUi.BuildFormFrame(cfg, cfg.items[0], 1, "");
         Check(string.Join("\n", formApp.Lines.ToArray()).Contains("应用地址"), "app form has the target field");
-        var formScr = UpdateUi.BuildFormFrame(cfg, cfg.items[1], 1, "", true);
+        var formScr = UpdateUi.BuildFormFrame(cfg, cfg.items[1], 1, "");
         string scrText = string.Join("\n", formScr.Lines.ToArray());
         Check(scrText.Contains("脚本地址") && scrText.Contains("启动器") && scrText.Contains("宿主"),
             "script form has target / launcher / host");

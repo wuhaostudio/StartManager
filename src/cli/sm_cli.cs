@@ -13,7 +13,10 @@ namespace StartManager.Cli
     {
         static int Main(string[] args)
         {
-            string cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "help";
+            // bare `sm` = guided add (defaults on Enter, Esc leaves). `sm help` lists
+            // the flag-based commands.
+            if (args.Length == 0) { Wizard.Run(Core.Load()); return 0; }
+            string cmd = args[0].ToLowerInvariant();
             switch (cmd)
             {
                 case "add": DoAdd(args); break;
@@ -27,6 +30,7 @@ namespace StartManager.Cli
         }
 
         // human label for the monitor window — concrete values only
+        // (the window is relative: it starts when the item's first window appears)
         static string SilentLabel(int ms)
         {
             int t = ms > 0 ? ms : 30000; // default (unset) = 30s
@@ -72,7 +76,15 @@ namespace StartManager.Cli
 
             if (exe == null)
             {
-                Style.Warn("usage: sm add <exe|script> [--name n] [--args s] [--title t] [--time 15s|30|5000ms] [--launcher L]");
+                // no path: guided add. Flags alone (`sm add --name x`) are a mistake,
+                // so explain instead of silently dropping them into the wizard.
+                if (a.Length > 1)
+                {
+                    Style.Warn("usage: sm add <exe|script> [--name n] [--args s] [--title t] [--time 15s] [--launcher L]");
+                    Style.Dim("or run `sm add` (or plain `sm`) for the guided add.");
+                    return;
+                }
+                Wizard.Run(Core.Load());
                 return;
             }
             exe = exe.Trim().Trim('"');
@@ -174,7 +186,8 @@ namespace StartManager.Cli
             {
                 Core.Log("cli " + mode + " '" + it.name + "' -> " + it.exe + (it.args == "" ? "" : " " + it.args));
                 Style.Ok(mode + " '" + it.name + "' -> " + it.exe + (it.args == "" ? "" : "  " + it.args));
-                Style.Dim("Starts silently at next logon (monitor " + SilentLabel(it.silentWindowMs) + ").");
+                Style.Dim("Starts silently at next logon (hides windows for " + SilentLabel(it.silentWindowMs)
+                    + " after its first window).");
             }
         }
 
@@ -238,7 +251,8 @@ namespace StartManager.Cli
             };
             Style.Table(new[] { "NAME", "TYPE", "ENABLED", "MONITOR", "WINDOW TITLE", "TARGET", "ARGS/LAUNCHER" }, rows, null, colors);
             Console.WriteLine();
-            Style.Dim("  At logon: start each enabled item, hide APP windows for MONITOR, then exit.");
+            Style.Dim("  At logon: start each enabled item; when an app's first window appears, hide its");
+            Style.Dim("  windows for MONITOR (relative timing), then exit.");
             Style.Dim("  Scripts are launch-only (no window hiding); ARGS/LAUNCHER shows the launcher id.");
             Style.Dim("  config: " + Core.CfgPath);
         }
@@ -327,17 +341,39 @@ namespace StartManager.Cli
         }
 
         // ---------- update: interactive config table ----------
+        static void ListItemNames(Config cfg)
+        {
+            if (cfg.items.Count == 0) return;
+            Console.WriteLine("  configured items:");
+            foreach (var it in cfg.items)
+                if (it != null) Console.WriteLine("    " + it.name + "  (" + (it.script ? "脚本" : "应用") + ", " + it.exe + ")");
+        }
+
         static void DoUpdate(string[] a)
         {
-            string nm = a.Length >= 2 ? a[1] : null;
+            string key = a.Length >= 2 ? a[1] : null;
             var cfg = Core.Load();
-            if (nm != null && Core.FindItem(cfg, nm) == null)
+            if (key != null)
             {
-                Style.Err("no item named '" + nm + "'");
-                return;
+                // accept the item name, the tracked process name or the exe/script
+                // file name — `sm update Feishu` and `sm update Feishu.exe` both work
+                var hits = Core.MatchItems(cfg, key);
+                if (hits.Count == 0)
+                {
+                    Style.Err("no item matching '" + key + "'");
+                    ListItemNames(cfg);
+                    return;
+                }
+                if (hits.Count > 1)
+                {
+                    Style.Warn("'" + key + "' 匹配到多个条目，请用完整条目名：");
+                    foreach (var h in hits) Console.WriteLine("  " + h.name + "  (" + h.exe + ")");
+                    return;
+                }
+                key = hits[0].name;
             }
-            Core.Log("cli update" + (nm != null ? " '" + nm + "'" : "") + " (table editor)");
-            UpdateUi.Run(cfg, nm);
+            Core.Log("cli update" + (key != null ? " '" + key + "'" : "") + " (table editor)");
+            UpdateUi.Run(cfg, key);
         }
 
         // ---------- help ----------
@@ -346,17 +382,25 @@ namespace StartManager.Cli
             Style.Info("sm — StartManager CLI (configuration only). Engine = sm-engine.exe (logon pass, no window).");
             Console.WriteLine();
             Style.Info("Commands:");
+            Console.WriteLine("  (no args)        guided add: one question at a time; Enter accepts the");
+            Console.WriteLine("                   default in parentheses; Esc leaves without writing.");
+            Console.WriteLine("  add              same guided add (no path = wizard).");
             Console.WriteLine("  add <exe|script> [--name n] [--args s] [--title t] [--time 15s|30|5000ms] [--launcher L]");
-            Console.WriteLine("                   add or update a startup item (same name updates it in place).");
+            Console.WriteLine("                   flag-based add/update (same name updates it in place).");
             Console.WriteLine("                   scripts auto-match a host by extension (built-in or learned);");
             Console.WriteLine("                   use --launcher <id> to override; --args/--title/--time apply to .exe items");
-            Console.WriteLine("  update [name]    interactive config editor: pick an item, then edit its fields");
+            Console.WriteLine("  update [name]    table editor: no name = pick an item, name = jump straight");
+            Console.WriteLine("                   to that item (item name / process name / exe name).");
+            Console.WriteLine("                   ↑↓ move, Enter edit, Space clear-and-edit, Esc exit.");
             Console.WriteLine("  remove <name>    remove an item");
             Console.WriteLine("  list             show the configured items");
             Console.WriteLine("  launchers [list|learn|forget]   view / teach / remove script host mappings");
             Console.WriteLine();
-            Style.Dim("At logon StartManager starts every enabled item, hides APP windows for the monitor");
-            Style.Dim("window, then exits. Scripts are launch-only (their host windows are never hidden).");
+            Style.Dim("At logon StartManager starts every enabled item, then for each APP item hides");
+            Style.Dim("its windows for the monitor window counted from that item's first window");
+            Style.Dim("(a slow-starting app still gets the full window), then exits.");
+            Style.Dim("Bringing an app back yourself during that window (click / tray / taskbar / Start)");
+            Style.Dim("stops hiding it for this pass. Scripts are launch-only (never hidden).");
             Style.Dim("Nothing else runs: no resident process, no window restore, no process guard, no hotkey.");
             Style.Dim("Config: " + Core.CfgPath);
             Style.Dim("Log:    " + Core.LogPath);

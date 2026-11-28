@@ -4,8 +4,9 @@ $ErrorActionPreference = 'Stop'
 #
 # ONE task only:
 #   StartManager - logon trigger: run sm-engine.exe once. The engine starts the
-#                  configured apps, hides their windows for the monitor window,
-#                  then EXITS. There is no keep-alive, no resident process.
+#                  configured apps, hides their windows for the monitor window
+#                  counted from each item's first window, then EXITS. There is no
+#                  keep-alive, no resident process.
 #
 # NOTE on variable names: `-File` runs load the user profile, and a profile can
 # leave session-wide *constrained* variables behind (this machine's profile
@@ -50,8 +51,9 @@ Write-Output ("  task: '" + $registered.TaskName + "'  State=" + $registered.Sta
 Write-Output ("  program dir: " + $deployDir)
 Write-Output ("  dev dir: " + (Split-Path $PSScriptRoot -Parent))
 Write-Output ("  config: " + (Join-Path $deployDir 'config.json'))
-Write-Output "  BEHAVIOR: at logon the engine starts every ENABLED item, hides its windows for the"
-Write-Output "            monitor window, then exits. No resident process, no window restore, no guard,"
+Write-Output "  BEHAVIOR: at logon the engine starts every ENABLED item, hides an APP item's"
+Write-Output "            windows for the monitor window counted from that item's first window,"
+Write-Output "            then exits. No resident process, no window restore, no guard,"
 Write-Output "            no hotkey, no keep-alive."
 Write-Output "  - add/update:      sm add <exePath> [--name n] [--args s] [--title t] [--time 30s]"
 Write-Output "  - edit config:     sm update [name]"

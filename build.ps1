@@ -10,8 +10,11 @@ $refs     = @("$fw\System.dll","$fw\System.Runtime.Serialization.dll","$fw\Syste
 $refArg   = ($refs | Where-Object { Test-Path $_ }) -join ','
 
 if (-not (Test-Path $csc64)) { throw "csc.exe not found at $csc64 (install .NET Framework 4.x developer components)" }
-$shared   = Join-Path $devDir 'src\shared\sm_shared.cs'
-if (-not (Test-Path $shared)) { throw "src\shared\sm_shared.cs not found under $devDir" }
+$shared   = @(
+  (Join-Path $devDir 'src\shared\sm_shared.cs'),
+  (Join-Path $devDir 'src\shared\sm_input.cs')
+)
+foreach ($f in $shared) { if (-not (Test-Path $f)) { throw "shared source not found: $f" } }
 New-Item $deployDir -ItemType Directory -Force | Out-Null
 
 function BuildExe($name, $target, $csFiles, $references) {
@@ -28,7 +31,7 @@ function BuildExe($name, $target, $csFiles, $references) {
 Write-Output "=== build dir: $devDir ==="
 Write-Output "=== deploy dir: $deployDir ==="
 Write-Output "building sm.exe (CLI, console /target:exe) ..."
-BuildExe 'sm' 'exe' @('src\cli\sm_cli.cs', 'src\cli\sm_update.cs', 'src\cli\sm_style.cs') $refArg
+BuildExe 'sm' 'exe' @('src\cli\sm_cli.cs', 'src\cli\sm_wizard.cs', 'src\cli\sm_update.cs', 'src\cli\sm_style.cs') $refArg
 Write-Output "building sm-engine.exe (logon pass, GUI /target:winexe) ..."
 BuildExe 'sm-engine' 'winexe' @('src\engine\sm_engine.cs') $refArg
 Write-Output "done. Run scripts\install_sm.ps1 to (re)point the logon task."

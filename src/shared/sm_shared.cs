@@ -10,8 +10,11 @@ using System.Runtime.Serialization.Json;
 
 // StartManager shared core: configuration + one logon pass.
 //
-// Scope: start each ENABLED item at logon (once) and hide its windows during
-// the configured monitor window. The engine exits when the pass is done.
+// Scope: start each ENABLED item at logon (once) and hide its windows for the
+// configured monitor window. The monitor window is RELATIVE per item: it starts
+// when that item's first real window is seen, not when the engine starts, so a
+// slow-starting app still gets the full window length. The engine exits when
+// every item's watch is done (or its first-window wait expires).
 // There is no resident process, no process guard, no window restore, no
 // hotkey and no UI: the only thing StartManager does after the pass is stop.
 //
@@ -27,7 +30,7 @@ namespace StartManager.Shared
         [DataMember] public string args = "";           // optional command line (e.g. the .ahk path for AutoHotkey64.exe)
         [DataMember] public string processName = "";    // process to track after launch
         [DataMember] public string windowTitle = "";    // optional title filter; empty = every real window
-        [DataMember] public int silentWindowMs = 0;     // monitor window; 0 = default 30000ms
+        [DataMember] public int silentWindowMs = 0;     // monitor window AFTER the first window; 0 = default 30000ms
         [DataMember] public bool enabled = true;        // disabled items are not started and not hidden
 
         // ---- script items (launch-only) ----
@@ -72,6 +75,7 @@ namespace StartManager.Shared
         [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int index);
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
         [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     }
 
     // ---------- script launchers: host interpreter + command line ----------
@@ -262,9 +266,135 @@ namespace StartManager.Shared
         }
     }
 
+    // ---------- relative monitor watch (one per APP item) ----------
+    // The monitor window T starts at the item's FIRST real window, not at pass
+    // start: an app that shows its UI at 3s or at 40s is watched for the full T
+    // from that moment. If no window ever shows up, the watch gives up after
+    // WaitFirstWindowMs so the engine can still exit.
+    //
+    // It also remembers the windows it hid. When one of them becomes visible
+    // again, DoPass asks the input monitor whether the user caused it (clicked
+    // the window, clicked the tray/taskbar icon, activated it, or is typing into
+    // it). Only a positively attributed user action releases the item for this
+    // pass; an app showing the window by itself is hidden again.
+    public enum WatchPhase { Waiting, Started, Watching, Finished, Timeout, Done }
+
+    public class Watch
+    {
+        public Item item;
+        public long startedAt;   // ms since pass start, when the item was launched/observed
+        public int monitorMs;    // T: hide windows for this long after the first window
+        public long firstSeen = -1;  // ms since pass start of the first real window
+        public int hides;        // windows hidden for this item
+        public long waitedMs;    // how long we waited for the first window
+        public bool done;
+
+        // windows this item hid; value = we have seen it hidden at least once after
+        // our own hide, so a later "visible" is not just our action settling
+        public Dictionary<IntPtr, bool> hidden = new Dictionary<IntPtr, bool>();
+
+        // Advance one poll tick. Mutates the watch, returns what the caller does.
+        public WatchPhase Step(long now, bool hasWindow, int waitFirstMs)
+        {
+            if (done) return WatchPhase.Done;
+            if (firstSeen < 0)
+            {
+                if (hasWindow) { firstSeen = now; return WatchPhase.Started; }
+                waitedMs = now - startedAt;
+                if (waitedMs >= waitFirstMs) { done = true; return WatchPhase.Timeout; }
+                return WatchPhase.Waiting;
+            }
+            if (now - firstSeen >= monitorMs) { done = true; return WatchPhase.Finished; }
+            return WatchPhase.Watching;
+        }
+
+        // remember the windows HideWindows acted on for this item
+        public void NoteHidden(List<IntPtr> acted)
+        {
+            if (acted == null) return;
+            foreach (var h in acted) if (!hidden.ContainsKey(h)) hidden[h] = false;
+        }
+
+        // Is a window we hid back on screen? Marks the others as "seen hidden"
+        // on the way. The caller decides whether that was the user or the app.
+        public IntPtr FindRestoredHiddenWindow(Func<IntPtr, bool> isVisible)
+        {
+            if (hidden.Count == 0) return IntPtr.Zero;
+            var keys = new List<IntPtr>(hidden.Keys);
+            foreach (var h in keys)
+            {
+                if (!isVisible(h)) { hidden[h] = true; continue; }
+                if (!hidden[h]) continue;       // our own hide may still be settling
+                return h;
+            }
+            return IntPtr.Zero;
+        }
+
+        // app re-showed the window: let the next tick treat it as a restore again
+        public void ReArm(IntPtr h)
+        {
+            if (hidden.ContainsKey(h)) hidden[h] = false;
+        }
+    }
+
     public static class Core
     {
         public const int SW_HIDE = 0;
+
+        // default monitor window after the first window (used when silentWindowMs is 0)
+        public const int DefMonitorMs = 30000;
+        // safety cap while waiting for the first window: never seen = skip the item
+        public const int WaitFirstWindowMs = 180000;
+
+        // input-attribution windows (hook based, see sm_input.cs)
+        public const int ManualInputWindowMs = 2000; // click/key on the app this recent = manual wake
+        public const int ActivationGraceMs = 1000;   // input just before our hidden window came back as foreground
+        public const int ShellWakeGraceMs = 1000;    // tray/taskbar/Start click just before the window came back
+
+        // Is the restored window the foreground window (or one of the app's)?
+        public static bool IsForegroundItem(IntPtr restored, IntPtr foreground, uint foregroundPid, HashSet<uint> pids)
+        {
+            if (restored != IntPtr.Zero && foreground == restored) return true;
+            return foregroundPid != 0 && pids != null && pids.Contains(foregroundPid);
+        }
+
+        // Why did the user wake this item? null = keep hiding (the app showed the
+        // window itself, or the input went somewhere else).
+        //   "click"        mouse down on a window owned by the app's process
+        //   "keys"         key down while the app's process was foreground
+        //   "activated"    our hidden window came back as the foreground window
+        //                  right after some input (taskbar/Start/Win+number/Tray)
+        //   "tray/taskbar" our hidden window came back right after a shell click
+        //                  (tray/taskbar/Start-menu clicks never reach the app)
+        public static string ManualWakeReason(InputLog log, HashSet<uint> pids, int nowTick,
+            bool restored, bool restoredIsForeground)
+        {
+            if (log == null || pids == null || pids.Count == 0) return null;
+            if (log.AnyClickOnPid(pids, nowTick, ManualInputWindowMs)) return "click";
+            if (log.AnyKeyOnPid(pids, nowTick, ManualInputWindowMs)) return "keys";
+            if (!restored) return null;
+            if (restoredIsForeground && log.AnyInput(nowTick, ActivationGraceMs)) return "activated";
+            if (log.AnyShellClick(nowTick, ShellWakeGraceMs)) return "tray/taskbar";
+            return null;
+        }
+
+        public static int MonitorMs(Item it)
+        {
+            return it != null && it.silentWindowMs > 0 ? it.silentWindowMs : DefMonitorMs;
+        }
+
+        // One watch per APP item with a process to track. Scripts are launch-only
+        // and never get a watch (their host is usually shared with other tools).
+        public static List<Watch> BuildWatches(List<Item> enabled, long startedAt)
+        {
+            var watches = new List<Watch>();
+            foreach (var it in enabled)
+            {
+                if (it == null || it.script || string.IsNullOrEmpty(it.processName)) continue;
+                watches.Add(new Watch { item = it, startedAt = startedAt, monitorMs = MonitorMs(it) });
+            }
+            return watches;
+        }
 
         // Self-contained: config/log live next to the running exe (deploy dir).
         static string Dir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
@@ -347,9 +477,20 @@ namespace StartManager.Shared
             }
         }
 
+        // The engine logs from the pass thread and (on failure) from the hook
+        // thread, so serialize the appends.
+        static readonly object logGate = new object();
+
         public static void Log(string m)
         {
-            try { Directory.CreateDirectory(Dir); File.AppendAllText(LogPath, DateTime.Now.ToString("HH:mm:ss") + "  " + m + Environment.NewLine); }
+            try
+            {
+                lock (logGate)
+                {
+                    Directory.CreateDirectory(Dir);
+                    File.AppendAllText(LogPath, DateTime.Now.ToString("HH:mm:ss") + "  " + m + Environment.NewLine);
+                }
+            }
             catch { }
         }
 
@@ -414,22 +555,26 @@ namespace StartManager.Shared
         }
 
         // Top-level windows of the process, optionally filtered by a title substring.
-        public static List<IntPtr> CollectWindows(string proc, string title)
+        // `pids` is what the input attribution compares click/key targets against.
+        public static List<IntPtr> CollectWindows(string proc, string title, out HashSet<uint> pids)
         {
             var res = new List<IntPtr>();
-            var pids = new HashSet<uint>();
+            // `out` parameters cannot be captured by the EnumWindows delegate, so
+            // fill a local set and hand it out at the end.
+            var found = new HashSet<uint>();
+            pids = found;
             try
             {
                 var ps = Process.GetProcessesByName(proc);
-                foreach (var p in ps) { pids.Add((uint)p.Id); p.Dispose(); }
+                foreach (var p in ps) { found.Add((uint)p.Id); p.Dispose(); }
             }
             catch { }
-            if (pids.Count == 0) return res;
+            if (found.Count == 0) return res;
             P.EP cb = delegate(IntPtr h, IntPtr x)
             {
                 uint pid;
                 P.GetWindowThreadProcessId(h, out pid);
-                if (pids.Contains(pid))
+                if (found.Contains(pid))
                 {
                     if (string.IsNullOrEmpty(title)) { res.Add(h); }
                     else
@@ -450,11 +595,11 @@ namespace StartManager.Shared
         // hosts, tray hosts, IME, zero-sized message windows); hiding that whole
         // set would disturb the app's internals. Keep only "real" windows:
         // unowned, non-tool, non-empty rectangles. Titled windows come first.
-        public static List<IntPtr> CollectAppWindows(string proc, string title)
+        public static List<IntPtr> CollectAppWindows(string proc, string title, out HashSet<uint> pids)
         {
             var titled = new List<IntPtr>();
             var rest = new List<IntPtr>();
-            foreach (var h in CollectWindows(proc, title))
+            foreach (var h in CollectWindows(proc, title, out pids))
             {
                 if (P.GetWindow(h, 4 /*GW_OWNER*/) != IntPtr.Zero) continue;
                 int ex = P.GetWindowLong(h, -20 /*GWL_EXSTYLE*/);
@@ -472,38 +617,46 @@ namespace StartManager.Shared
 
         // Hide the app's real windows through its own "minimize to tray" path
         // (SC_MINIMIZE), falling back to SW_HIDE for windows that stay iconic
-        // (taskbar minimize; the app has no tray path).
-        public static int HideWindows(Item it)
+        // (taskbar minimize; the app has no tray path). `wins` = the item's
+        // CollectAppWindows result, so "is there a window?" and hiding share one
+        // enumeration. Windows we acted on are appended to `acted` so the watch
+        // can tell "the user restored it" from "the app re-showed it".
+        public static int HideWindows(List<IntPtr> wins, List<IntPtr> acted)
         {
             int n = 0;
-            foreach (var h in CollectAppWindows(it.processName, it.windowTitle))
+            foreach (var h in wins)
             {
                 if (!P.IsWindowVisible(h)) continue;
                 if (P.IsIconic(h))
                 {
-                    if (P.ShowWindow(h, SW_HIDE)) n++;
+                    if (P.ShowWindow(h, SW_HIDE)) { n++; if (acted != null) acted.Add(h); }
                 }
                 else
                 {
                     P.SendMessage(h, 0x0112 /*WM_SYSCOMMAND*/, new IntPtr(0xF020 /*SC_MINIMIZE*/), IntPtr.Zero);
                     n++;
+                    if (acted != null) acted.Add(h);
                 }
             }
             return n;
         }
 
-        // ---------- the one logon pass: start if needed + poll-hide for T ----------
-        // T = the whole monitoring window (silentWindowMs per item, default 30s).
-        // During T every 250ms we hide visible windows. No distinction between
-        // "already running" and "cold-started": late popups are caught too.
+        // ---------- the one logon pass: start if needed + relative hide watch ----------
+        // T = the monitor window of that item (silentWindowMs, default 30s) and it
+        // starts at the item's FIRST real window, so slow cold starts still get the
+        // full T. Every APP item gets its own watch; every 250ms tick hides the
+        // visible real windows of the items that are still watching. A watch ends T
+        // ms after its first window, or after WaitFirstWindowMs if no window ever
+        // appears (the engine has to exit).
         public static void DoPass(Config cfg)
         {
             var enabled = new List<Item>();
             foreach (var i in cfg.items) if (i != null && i.enabled) enabled.Add(i);
             if (enabled.Count == 0) { Log("pass: no enabled items"); return; }
 
-            const int iv = 250;      // poll interval
-            const int defT = 30000;  // default monitor window = 30s
+            const int iv = 250; // poll interval
+
+            var sw = Stopwatch.StartNew();
 
             // 1. launch items that are not running yet
             foreach (var it in enabled)
@@ -526,35 +679,133 @@ namespace StartManager.Shared
                 }
             }
 
-            // 2. longest monitor window among APP items (scripts are launch-only)
-            int maxT = 0;
-            foreach (var it in enabled)
+            // 2. one relative watch per APP item (scripts are launch-only)
+            var watches = BuildWatches(enabled, sw.ElapsedMilliseconds);
+            if (watches.Count == 0)
             {
-                if (it.script) continue;
-                int t = it.silentWindowMs > 0 ? it.silentWindowMs : defT;
-                if (t > maxT) maxT = t;
+                Log(string.Format("pass done: {0} item(s), 0 hide-op(s), no app items, {1}ms",
+                    enabled.Count, sw.ElapsedMilliseconds));
+                return;
             }
 
-            // 3. hide visible windows every 250ms for maxT
-            var sw = Stopwatch.StartNew();
+            // 3. input monitor: low-level mouse/keyboard hooks, only for this pass.
+            // They are what lets the engine tell "the user woke the app" from "the
+            // app showed a window by itself" (see sm_input.cs / ManualWakeReason).
+            var inputLog = new InputLog();
+            InputMonitor input = InputMonitor.Start(inputLog);
+
+            // 4. per-item relative watch: poll until every watch is done
             int hides = 0;
-            while (sw.ElapsedMilliseconds < maxT)
+            try
             {
-                foreach (var it in enabled)
+                while (true)
                 {
-                    if (it.script) continue;
-                    if (string.IsNullOrEmpty(it.processName)) continue;
-                    hides += HideWindows(it);
+                    bool pending = false;
+                    long now = sw.ElapsedMilliseconds;
+                    int nowTick = Environment.TickCount;
+                    inputLog.Trim(nowTick, 5000);
+
+                    foreach (var w in watches)
+                    {
+                        if (w.done) continue;
+                        pending = true;
+
+                        HashSet<uint> pids;
+                        var wins = CollectAppWindows(w.item.processName, w.item.windowTitle, out pids);
+                        var phase = w.Step(now, wins.Count > 0, WaitFirstWindowMs);
+
+                        if (phase == WatchPhase.Started)
+                            Log(string.Format("pass: first window '{0}' at {1}ms -> hide for {2}ms",
+                                w.item.name, now - w.startedAt, w.monitorMs));
+
+                        if (phase == WatchPhase.Started || phase == WatchPhase.Watching)
+                        {
+                            // Did the user wake this item? Only a positively attributed
+                            // action releases it: a click on its window, typing into it,
+                            // the window coming back as the foreground window right after
+                            // input, or a tray/taskbar/Start click. Everything else is
+                            // "the app showed it itself" -> hide again.
+                            IntPtr restored = w.FindRestoredHiddenWindow(
+                                delegate(IntPtr h) { return P.IsWindowVisible(h); });
+                            bool restoredForeground = false;
+                            if (restored != IntPtr.Zero)
+                            {
+                                IntPtr fg = P.GetForegroundWindow();
+                                uint fgPid = 0;
+                                if (fg != IntPtr.Zero) P.GetWindowThreadProcessId(fg, out fgPid);
+                                restoredForeground = IsForegroundItem(restored, fg, fgPid, pids);
+                            }
+
+                            string reason = ManualWakeReason(inputLog, pids, nowTick,
+                                restored != IntPtr.Zero, restoredForeground);
+                            if (reason != null)
+                            {
+                                w.done = true;
+                                Log(string.Format("pass: '{0}' user woke it ({1}) -> stop hiding (this pass, {2} hide-op(s))",
+                                    w.item.name, reason, w.hides));
+                                continue;
+                            }
+
+                            if (restored != IntPtr.Zero) w.ReArm(restored);   // app re-show: hide again
+
+                            var acted = new List<IntPtr>();
+                            int n = HideWindows(wins, acted);
+                            w.hides += n;
+                            hides += n;
+                            w.NoteHidden(acted);
+                        }
+                        else if (phase == WatchPhase.Finished)
+                            Log(string.Format("pass: '{0}' watch done at {1}ms after first window ({2} hide-op(s))",
+                                w.item.name, now - w.firstSeen, w.hides));
+                        else if (phase == WatchPhase.Timeout)
+                            Log(string.Format("pass: '{0}' no window within {1}ms -> skipped",
+                                w.item.name, WaitFirstWindowMs));
+                    }
+                    if (!pending) break;
+                    Thread.Sleep(iv);
                 }
-                Thread.Sleep(iv);
             }
-            Log(string.Format("pass done: {0} item(s), {1} hide-op(s), monitor {2}ms", enabled.Count, hides, maxT));
+            finally
+            {
+                if (input != null) input.Stop();
+            }
+
+            Log(string.Format("pass done: {0} item(s), {1} hide-op(s), relative monitor, {2}ms",
+                enabled.Count, hides, sw.ElapsedMilliseconds));
         }
 
         public static Item FindItem(Config cfg, string name)
         {
             foreach (var i in cfg.items) if (string.Equals(i.name, name, StringComparison.OrdinalIgnoreCase)) return i;
             return null;
+        }
+
+        // Fuzzy item lookup for `sm update <name>`: exact item name first, then the
+        // tracked process name, then the exe/script file name. Returns every match
+        // so the caller can report ambiguity instead of guessing.
+        public static List<Item> MatchItems(Config cfg, string key)
+        {
+            var hits = new List<Item>();
+            if (cfg == null || cfg.items == null || string.IsNullOrEmpty(key)) return hits;
+            string k = key.Trim().ToLowerInvariant();
+
+            foreach (var it in cfg.items)
+                if (it != null && (it.name ?? "").ToLowerInvariant() == k) hits.Add(it);
+            if (hits.Count > 0) return hits;
+
+            foreach (var it in cfg.items)
+                if (it != null && (it.processName ?? "").ToLowerInvariant() == k) hits.Add(it);
+            if (hits.Count > 0) return hits;
+
+            foreach (var it in cfg.items)
+                if (it != null && !string.IsNullOrEmpty(it.exe) && Path.GetFileNameWithoutExtension(it.exe).ToLowerInvariant() == k)
+                    hits.Add(it);
+            if (hits.Count > 0) return hits;
+
+            foreach (var it in cfg.items)
+                if (it != null && !string.IsNullOrEmpty(it.exe) && Path.GetFileName(it.exe).ToLowerInvariant() == k)
+                    hits.Add(it);
+            return hits;
         }
     }
 }
